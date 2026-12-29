@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QLineEdit, QMessageBox, QPushButton, QSizePolicy, QSlider, QTableWidget,
     QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QUrl, Signal, QProcess, QTemporaryDir, QTimer
 from PySide6.QtGui import QPixmap
 
 try:
@@ -36,6 +36,7 @@ class AssetsManagerDialog(QDialog):
         self._original_pixmap = QPixmap()
         self.player = None
         self.audio_output = None
+        self._conversion = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(24, 22, 24, 18)
@@ -400,6 +401,8 @@ class AssetsManagerDialog(QDialog):
         self.lbl_volume.setText(f"音量：{value}%")
 
     def _replace_audio(self):
+        if self._conversion is not None:
+            return
         current = self._selected_path(self.aud_table)
         if current is None:
             return
@@ -408,7 +411,70 @@ class AssetsManagerDialog(QDialog):
             return
         self._release_audio()
         source = Path(source)
-        preferred = source.suffix.lower() if source.suffix.lower() in AUDIO_EXTS_ALLOWED else ".wav"
+        if source.suffix.lower() not in AUDIO_EXTS_ALLOWED:
+            self._convert_audio(source, current)
+            return
+        self._commit_audio(source, current)
+
+    def _convert_audio(self, source, current):
+        # Keep ffmpeg away from the skin. Only the normal backup/replace path
+        # below may publish a completed conversion.
+        directory = QTemporaryDir()
+        if not directory.isValid():
+            QMessageBox.critical(self, "音频替换失败", directory.errorString())
+            return
+        output = Path(directory.filePath("converted.wav"))
+        skin_root = self.skin_root
+        process = QProcess(self)
+        self._conversion = process
+        self._conversion_directory = directory
+        self.aud_tab.setEnabled(False)
+        self.backup_hint.setText("音频转换中，关闭窗口可取消")
+        process.setStandardErrorFile(QProcess.nullDevice())
+        process.setStandardOutputFile(QProcess.nullDevice())
+        timer = QTimer(process)
+        timer.setSingleShot(True)
+
+        def finish(error=None):
+            if self._conversion is not process:
+                return
+            self._conversion = None
+            timer.stop()
+            process.deleteLater()
+            self.aud_tab.setEnabled(True)
+            self.backup_hint.setText("原文件备份：皮肤目录 / __conflicts_backup")
+            try:
+                if not error and (self.skin_root != skin_root or
+                                  self._selected_path(self.aud_table) != current or not current.is_file()):
+                    error = "音频选择已改变，已取消替换"
+                if error:
+                    self._on_audio_selection_changed()
+                    QMessageBox.critical(self, "音频替换失败", error)
+                else:
+                    self._commit_audio(output, current)
+            finally:
+                directory.remove()
+
+        def timed_out():
+            process.kill()
+            finish("音频转换超时，原素材未更改")
+
+        def completed(code, status):
+            ok = status == QProcess.NormalExit and code == 0 and output.is_file()
+            finish(None if ok else "音频转换失败，原素材未更改")
+
+        def failed(reason):
+            if reason == QProcess.FailedToStart:
+                finish("无法启动 ffmpeg，请检查安装或使用 WAV、OGG、MP3 音频")
+
+        timer.timeout.connect(timed_out)
+        process.finished.connect(completed)
+        process.errorOccurred.connect(failed)
+        timer.start(120_000)
+        process.start("ffmpeg", ["-nostdin", "-y", "-i", str(source), "-vn", str(output)])
+
+    def _commit_audio(self, source, current):
+        preferred = source.suffix.lower()
         try:
             final = replace_audio(source, current, prefer_ext=preferred, skin_root=self.skin_root)
         except Exception as exc:
@@ -441,5 +507,14 @@ class AssetsManagerDialog(QDialog):
         self.backup_hint.setText(f"已整理 {len(duplicates)} 组冲突；原文件已保存在 __conflicts_backup")
 
     def done(self, result):
+        if self._conversion is not None:
+            process = self._conversion
+            self._conversion = None
+            process.kill()
+            process.waitForFinished(1000)
+            self._conversion_directory.remove()
+            process.deleteLater()
+            self.aud_tab.setEnabled(True)
+            self.backup_hint.setText("原文件备份：皮肤目录 / __conflicts_backup")
         self._release_audio()
         super().done(result)
